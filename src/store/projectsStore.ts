@@ -42,8 +42,13 @@ interface ProjectsState {
 
   fetchMachineParts: (machineId: string) => Promise<void>;
   createMachinePart: (part: Omit<ProjectMachinePart, 'id' | 'created_at' | 'updated_at'>) => Promise<ProjectMachinePart | null>;
+  createMachinePartsBatch: (
+    parts: Array<Omit<ProjectMachinePart, 'id' | 'created_at' | 'updated_at'>>,
+    onProgress?: (current: number, success: number, failed: number) => void
+  ) => Promise<{ success: number; failed: number; errors: string[] }>;
   updateMachinePart: (id: string, updates: Partial<ProjectMachinePart>) => Promise<void>;
   deleteMachinePart: (id: string) => Promise<void>;
+  deleteAllMachineParts: (machineId: string) => Promise<void>;
 
   fetchSupplierOrders: (projectId: string) => Promise<void>;
   createSupplierOrder: (order: Omit<ProjectSupplierOrder, 'id' | 'created_at' | 'updated_at'>) => Promise<ProjectSupplierOrder | null>;
@@ -344,6 +349,115 @@ export const useProjectsStore = create<ProjectsState>((set, get) => ({
     }
   },
 
+  createMachinePartsBatch: async (parts, onProgress) => {
+    set({ isLoading: true, error: null });
+    let successCount = 0;
+    let failedCount = 0;
+    const errors: string[] = [];
+
+    try {
+      if (parts.length === 0) {
+        set({ isLoading: false });
+        return { success: 0, failed: 0, errors: [] };
+      }
+
+      // Traiter par lots de 20
+      const batchSize = 20;
+      let totalProcessed = 0;
+      
+      for (let i = 0; i < parts.length; i += batchSize) {
+        const batch = parts.slice(i, i + batchSize);
+        
+        try {
+          const { data, error } = await supabase
+            .from('project_machine_parts')
+            .insert(batch)
+            .select();
+
+          if (error) throw error;
+          
+          if (data) {
+            successCount += data.length;
+            totalProcessed += data.length;
+            
+            // Appeler le callback de progression
+            if (onProgress) {
+              onProgress(totalProcessed, successCount, failedCount);
+            }
+          }
+        } catch (batchError) {
+          // Si le lot échoue, essayer pièce par pièce pour identifier les problèmes
+          console.log(`Lot ${Math.floor(i/batchSize) + 1} a échoué, traitement individuel...`);
+          
+          for (const part of batch) {
+            try {
+              const { data, error } = await supabase
+                .from('project_machine_parts')
+                .insert([part])
+                .select()
+                .single();
+
+              if (error) {
+                // Analyser le type d'erreur
+                let errorMsg = `Pièce ${part.part_number}`;
+                
+                if (error.code === '23505') {
+                  errorMsg += ': Doublon détecté (déjà existante)';
+                } else if (error.code === '23503') {
+                  errorMsg += ': Référence invalide (machine_id)';
+                } else if (error.code === '23502') {
+                  errorMsg += ': Champ requis manquant';
+                } else {
+                  errorMsg += `: ${error.message}`;
+                }
+                
+                throw new Error(errorMsg);
+              }
+              
+              if (data) {
+                successCount++;
+                totalProcessed++;
+                
+                // Appeler le callback de progression
+                if (onProgress) {
+                  onProgress(totalProcessed, successCount, failedCount);
+                }
+              }
+            } catch (partError) {
+              failedCount++;
+              totalProcessed++;
+              const errorMessage = partError instanceof Error 
+                ? partError.message 
+                : `Pièce ${part.part_number}: Erreur inconnue`;
+              errors.push(errorMessage);
+              
+              // Appeler le callback de progression même en cas d'erreur
+              if (onProgress) {
+                onProgress(totalProcessed, successCount, failedCount);
+              }
+              
+              // Logger pour debug
+              console.error(`Échec pour ${part.part_number}:`, partError);
+            }
+          }
+        }
+      }
+
+      // Rafraîchir les vues analytics une seule fois après tous les ajouts
+      if (successCount > 0 && parts.length > 0) {
+        await supabase.rpc('refresh_project_analytics_views');
+        // Rafraîchir les pièces de la machine
+        await get().fetchMachineParts(parts[0].machine_id);
+      }
+
+      set({ isLoading: false });
+      return { success: successCount, failed: failedCount, errors };
+    } catch (error) {
+      set({ error: (error as Error).message, isLoading: false });
+      return { success: successCount, failed: failedCount, errors: [(error as Error).message] };
+    }
+  },
+
   updateMachinePart: async (id, updates) => {
     set({ isLoading: true, error: null });
     try {
@@ -383,6 +497,25 @@ export const useProjectsStore = create<ProjectsState>((set, get) => ({
         await get().fetchMachineParts(part.machine_id);
       }
       set({ isLoading: false });
+    } catch (error) {
+      set({ error: (error as Error).message, isLoading: false });
+    }
+  },
+
+  deleteAllMachineParts: async (machineId: string) => {
+    set({ isLoading: true, error: null });
+    try {
+      const { error } = await supabase
+        .from('project_machine_parts')
+        .delete()
+        .eq('machine_id', machineId);
+
+      if (error) throw error;
+
+      await supabase.rpc('refresh_project_analytics_views');
+
+      set({ isLoading: false });
+      await get().fetchMachineParts(machineId);
     } catch (error) {
       set({ error: (error as Error).message, isLoading: false });
     }

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { ArrowLeft, Plus, CreditCard as Edit2, Trash2, Save, X, Package, TrendingUp, Loader2, BarChart3, FileText } from 'lucide-react';
+import { ArrowLeft, Plus, CreditCard as Edit2, Trash2, Save, X, Package, TrendingUp, Loader2, BarChart3, FileText, Search } from 'lucide-react';
 import { useProjectsStore } from '../store/projectsStore';
 import { useUserStore } from '../store/userStore';
 import { ProjectMachine, ProjectMachinePart, ProjectMachineOrderNumber } from '../types';
@@ -56,8 +56,10 @@ export function ProjectDetailsInterface() {
     createMachineOrderNumber,
     deleteMachineOrderNumber,
     createMachinePart,
+    createMachinePartsBatch,
     updateMachinePart,
     deleteMachinePart,
+    deleteAllMachineParts,
     createSupplierOrder,
     deleteSupplierOrder,
     createBranch,
@@ -96,6 +98,14 @@ export function ProjectDetailsInterface() {
   const [bulkOrderMachineId, setBulkOrderMachineId] = useState<string | null>(null);
   const [bulkSupplierOrderInput, setBulkSupplierOrderInput] = useState('');
   const [showBulkSupplierModal, setShowBulkSupplierModal] = useState(false);
+  const [partSearchQuery, setPartSearchQuery] = useState('');
+  const [importProgress, setImportProgress] = useState<{
+    isImporting: boolean;
+    current: number;
+    total: number;
+    success: number;
+    failed: number;
+  } | null>(null);
 
   const isAdmin = user?.role === 'admin';
 
@@ -261,6 +271,26 @@ export function ProjectDetailsInterface() {
     }
   };
 
+  const handleDeleteAllParts = async (machineId: string) => {
+    if (!window.confirm('Êtes-vous sûr de vouloir supprimer TOUTES les pièces de cette machine ? Cette action est irréversible.')) {
+      return;
+    }
+    
+    await deleteAllMachineParts(machineId);
+  };
+
+  const filteredMachineParts = React.useMemo(() => {
+    if (!partSearchQuery.trim()) {
+      return machineParts;
+    }
+    
+    const query = partSearchQuery.toLowerCase().trim();
+    return machineParts.filter(part => 
+      part.part_number.toLowerCase().includes(query) ||
+      (part.description && part.description.toLowerCase().includes(query))
+    );
+  }, [machineParts, partSearchQuery]);
+
   const openEditPart = (part: ProjectMachinePart) => {
     setEditingPart(part);
     setPartForm({
@@ -277,51 +307,131 @@ export function ProjectDetailsInterface() {
     if (!selectedMachine || !bulkPartInput.trim()) return;
 
     const lines = bulkPartInput.trim().split('\n');
-    const parts: Array<{ part_number: string; description: string; quantity_required: number }> = [];
+    const parts: Array<{ part_number: string; description: string; quantity_required: number; machine_id: string }> = [];
+    
+    // Statistiques de parsing
+    let emptyLines = 0;
+    let invalidFormat = 0;
+    let invalidQuantity = 0;
+    let emptyPartNumber = 0;
 
     for (const line of lines) {
-      if (!line.trim()) continue;
+      if (!line.trim()) {
+        emptyLines++;
+        continue;
+      }
 
       const columns = line.split('\t').map(col => col.trim());
 
-      if (columns.length >= 2) {
-        const part_number = columns[0];
-        const quantity = parseFloat(columns[1]) || 0;
-        const description = columns.length >= 3 ? columns[2] : '';
-
-        if (part_number && quantity > 0) {
-          parts.push({
-            part_number,
-            description,
-            quantity_required: quantity
-          });
-        }
+      if (columns.length < 2) {
+        invalidFormat++;
+        continue;
       }
+
+      const part_number = columns[0];
+      const quantity = parseFloat(columns[1]) || 0;
+      const description = columns.length >= 3 ? columns[2] : '';
+
+      // Validation améliorée avec trim
+      const trimmedPartNumber = part_number.trim();
+      if (trimmedPartNumber.length === 0) {
+        emptyPartNumber++;
+        continue;
+      }
+
+      if (quantity < 0) {
+        invalidQuantity++;
+        continue;
+      }
+
+      parts.push({
+        machine_id: selectedMachine,
+        part_number: trimmedPartNumber,
+        description: description.trim(),
+        quantity_required: quantity
+      });
     }
 
     if (parts.length === 0) {
-      alert('No valid part found. Expected format:\nPart_number [TAB] Quantity [TAB] Description (optional)');
+      alert(`Aucune pièce valide trouvée.\n\nStatistiques:\n- Lignes vides: ${emptyLines}\n- Format invalide: ${invalidFormat}\n- Numéro de pièce vide: ${emptyPartNumber}\n- Quantité invalide (<0): ${invalidQuantity}`);
       return;
     }
 
-    let successCount = 0;
-    for (const part of parts) {
-      const result = await createMachinePart({
-        machine_id: selectedMachine,
-        ...part
+    // Initialiser la barre de progression
+    setImportProgress({
+      isImporting: true,
+      current: 0,
+      total: parts.length,
+      success: 0,
+      failed: 0
+    });
+
+    // Utiliser la nouvelle fonction batch avec callback de progression
+    const result = await createMachinePartsBatch(parts, (current, success, failed) => {
+      setImportProgress({
+        isImporting: true,
+        current,
+        total: parts.length,
+        success,
+        failed
       });
-      if (result) successCount++;
+    });
+
+    // Finaliser la progression
+    setImportProgress({
+      isImporting: false,
+      current: parts.length,
+      total: parts.length,
+      success: result.success,
+      failed: result.failed
+    });
+
+    // Construire un rapport détaillé
+    let message = `\n=== RAPPORT D'IMPORTATION ===\n\n`;
+    message += `✅ ${result.success} pièce(s) ajoutée(s) avec succès\n`;
+    
+    if (result.failed > 0) {
+      message += `❌ ${result.failed} pièce(s) n'ont pas pu être ajoutée(s)\n`;
+    }
+    
+    // Statistiques de parsing
+    const totalProcessed = parts.length + emptyLines + invalidFormat + emptyPartNumber + invalidQuantity;
+    message += `\n📊 Statistiques de parsing:\n`;
+    message += `- Lignes totales: ${lines.length}\n`;
+    message += `- Lignes traitées: ${totalProcessed}\n`;
+    message += `- Lignes vides ignorées: ${emptyLines}\n`;
+    message += `- Format invalide: ${invalidFormat}\n`;
+    message += `- Numéro de pièce vide: ${emptyPartNumber}\n`;
+    message += `- Quantité invalide (<0): ${invalidQuantity}\n`;
+    message += `- Pièces valides préparées: ${parts.length}\n`;
+    
+    if (result.errors.length > 0) {
+      message += `\n⚠️ Erreurs détaillées (${Math.min(10, result.errors.length)} premières):\n`;
+      result.errors.slice(0, 10).forEach((error, idx) => {
+        message += `${idx + 1}. ${error}\n`;
+      });
+      if (result.errors.length > 10) {
+        message += `... et ${result.errors.length - 10} autres erreurs (voir la console)\n`;
+      }
+      console.error('Toutes les erreurs:', result.errors);
     }
 
-    if (successCount > 0) {
-      setShowPartModal(false);
-      setBulkPartInput('');
-      setPartForm({
-        part_number: '',
-        description: '',
-        quantity_required: 0
-      });
-      alert(`${successCount} part(s) added successfully!`);
+    alert(message);
+    
+    if (result.success > 0) {
+      // Attendre un peu pour que l'utilisateur voie la progression complète
+      setTimeout(() => {
+        setImportProgress(null);
+        setShowPartModal(false);
+        setBulkPartInput('');
+        setPartForm({
+          part_number: '',
+          description: '',
+          quantity_required: 0
+        });
+      }, 1000);
+    } else {
+      setImportProgress(null);
     }
   };
 
@@ -642,78 +752,126 @@ export function ProjectDetailsInterface() {
                             <div>
                               <div className="flex justify-between items-center mb-4">
                                 <h4 className="font-medium text-gray-900">Required Parts</h4>
-                              {isAdmin && (
-                                <button
-                                  onClick={() => {
-                                    setEditingPart(null);
-                                    setPartForm({
-                                      part_number: '',
-                                      description: '',
-                                      quantity_required: 0
-                                    });
-                                    setShowPartModal(true);
-                                  }}
-                                  className="flex items-center gap-2 px-3 py-1 bg-green-600 text-white text-sm rounded hover:bg-green-700 transition-colors"
-                                >
-                                  <Plus className="h-4 w-4" />
-                                  Add Part(s)
-                                </button>
-                              )}
-                            </div>
-
-                            {machineParts.length === 0 ? (
-                              <p className="text-center text-gray-500 py-4">No parts configured</p>
-                            ) : (
-                              <div className="overflow-x-auto">
-                                <table className="w-full text-sm">
-                                  <thead className="bg-gray-50">
-                                    <tr>
-                                      <th className="px-4 py-2 text-left font-medium text-gray-700">
-                                        Part Number
-                                      </th>
-                                      <th className="px-4 py-2 text-left font-medium text-gray-700">
-                                        Description
-                                      </th>
-                                      <th className="px-4 py-2 text-left font-medium text-gray-700">
-                                        Required Quantity
-                                      </th>
-                                      {isAdmin && (
-                                        <th className="px-4 py-2 text-left font-medium text-gray-700">
-                                          Actions
-                                        </th>
+                                <div className="flex gap-2">
+                                  {/* Barre de recherche */}
+                                  <div className="relative">
+                                    <Search className="absolute left-2 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" />
+                                    <input
+                                      type="text"
+                                      value={partSearchQuery}
+                                      onChange={(e) => setPartSearchQuery(e.target.value)}
+                                      placeholder="Rechercher une pièce..."
+                                      className="pl-8 pr-3 py-1 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none w-64"
+                                    />
+                                  </div>
+                                  
+                                  {isAdmin && (
+                                    <>
+                                      <button
+                                        onClick={() => {
+                                          setEditingPart(null);
+                                          setPartForm({
+                                            part_number: '',
+                                            description: '',
+                                            quantity_required: 0
+                                          });
+                                          setShowPartModal(true);
+                                        }}
+                                        className="flex items-center gap-2 px-3 py-1 bg-green-600 text-white text-sm rounded hover:bg-green-700 transition-colors"
+                                      >
+                                        <Plus className="h-4 w-4" />
+                                        Add Part(s)
+                                      </button>
+                                      
+                                      {machineParts.length > 0 && (
+                                        <button
+                                          onClick={() => handleDeleteAllParts(selectedMachine!)}
+                                          className="flex items-center gap-2 px-3 py-1 bg-red-600 text-white text-sm rounded hover:bg-red-700 transition-colors"
+                                          title="Supprimer toutes les pièces"
+                                        >
+                                          <Trash2 className="h-4 w-4" />
+                                          Delete All
+                                        </button>
                                       )}
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y">
-                                    {machineParts.map((part) => (
-                                      <tr key={part.id} className="hover:bg-gray-50">
-                                        <td className="px-4 py-2">{part.part_number}</td>
-                                        <td className="px-4 py-2">{part.description || '-'}</td>
-                                        <td className="px-4 py-2">{part.quantity_required}</td>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              {machineParts.length === 0 ? (
+                                <p className="text-center text-gray-500 py-4">No parts configured</p>
+                              ) : filteredMachineParts.length === 0 ? (
+                                <div className="text-center py-4">
+                                  <p className="text-gray-500">Aucune pièce trouvée pour "{partSearchQuery}"</p>
+                                  <button
+                                    onClick={() => setPartSearchQuery('')}
+                                    className="mt-2 text-blue-600 hover:text-blue-700 text-sm"
+                                  >
+                                    Réinitialiser la recherche
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="overflow-x-auto">
+                                  <div className="mb-2 text-sm text-gray-600">
+                                    Affichage de {filteredMachineParts.length} sur {machineParts.length} pièce(s)
+                                    {partSearchQuery && (
+                                      <button
+                                        onClick={() => setPartSearchQuery('')}
+                                        className="ml-2 text-blue-600 hover:text-blue-700"
+                                      >
+                                        Effacer
+                                      </button>
+                                    )}
+                                  </div>
+                                  <table className="w-full text-sm">
+                                    <thead className="bg-gray-50">
+                                      <tr>
+                                        <th className="px-4 py-2 text-left font-medium text-gray-700">
+                                          Part Number
+                                        </th>
+                                        <th className="px-4 py-2 text-left font-medium text-gray-700">
+                                          Description
+                                        </th>
+                                        <th className="px-4 py-2 text-left font-medium text-gray-700">
+                                          Required Quantity
+                                        </th>
                                         {isAdmin && (
-                                          <td className="px-4 py-2">
-                                            <div className="flex gap-2">
-                                              <button
-                                                onClick={() => openEditPart(part)}
-                                                className="p-1 border border-gray-300 rounded hover:bg-white transition-colors"
-                                              >
-                                                <Edit2 className="h-3 w-3 text-gray-600" />
-                                              </button>
-                                              <button
-                                                onClick={() => handleDeletePart(part.id)}
-                                                className="p-1 border border-red-300 rounded hover:bg-red-50 transition-colors"
-                                              >
-                                                <Trash2 className="h-3 w-3 text-red-600" />
-                                              </button>
-                                            </div>
-                                          </td>
+                                          <th className="px-4 py-2 text-left font-medium text-gray-700">
+                                            Actions
+                                          </th>
                                         )}
                                       </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
+                                    </thead>
+                                    <tbody className="divide-y">
+                                      {filteredMachineParts.map((part) => (
+                                        <tr key={part.id} className="hover:bg-gray-50">
+                                          <td className="px-4 py-2">{part.part_number}</td>
+                                          <td className="px-4 py-2">{part.description || '-'}</td>
+                                          <td className="px-4 py-2">{part.quantity_required}</td>
+                                          {isAdmin && (
+                                            <td className="px-4 py-2">
+                                              <div className="flex gap-2">
+                                                <button
+                                                  onClick={() => openEditPart(part)}
+                                                  className="p-1 border border-gray-300 rounded hover:bg-white transition-colors"
+                                                >
+                                                  <Edit2 className="h-3 w-3 text-gray-600" />
+                                                </button>
+                                                <button
+                                                  onClick={() => handleDeletePart(part.id)}
+                                                  className="p-1 border border-red-300 rounded hover:bg-red-50 transition-colors"
+                                                >
+                                                  <Trash2 className="h-3 w-3 text-red-600" />
+                                                </button>
+                                              </div>
+                                            </td>
+                                          )}
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
                             </div>
                           </div>
                         )}
@@ -1084,6 +1242,40 @@ export function ProjectDetailsInterface() {
                         {bulkPartInput.trim().split('\n').filter(line => line.trim()).length} line(s) detected
                       </p>
                     </div>
+
+                    {importProgress && (
+                      <div className="mb-4 p-4 bg-blue-50 border border-blue-200 rounded-lg">
+                        <div className="flex justify-between items-center mb-2">
+                          <span className="text-sm font-medium text-blue-900">
+                            Import en cours...
+                          </span>
+                          <span className="text-sm text-blue-700">
+                            {importProgress.current} / {importProgress.total}
+                          </span>
+                        </div>
+                        
+                        {/* Barre de progression */}
+                        <div className="w-full bg-blue-200 rounded-full h-3 mb-2">
+                          <div
+                            className="bg-blue-600 h-3 rounded-full transition-all duration-300"
+                            style={{ 
+                              width: `${(importProgress.current / importProgress.total) * 100}%` 
+                            }}
+                          />
+                        </div>
+                        
+                        {/* Statistiques */}
+                        <div className="flex justify-between text-xs text-blue-700">
+                          <span>✅ Succès: {importProgress.success}</span>
+                          <span>❌ Échecs: {importProgress.failed}</span>
+                          <span>
+                            {importProgress.isImporting 
+                              ? `${Math.round((importProgress.current / importProgress.total) * 100)}%`
+                              : 'Terminé'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="flex gap-3 pt-4">
                       <button
